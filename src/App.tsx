@@ -2,21 +2,9 @@ import { useMemo, useRef, useState } from 'react';
 import { Clock, DoorOpen, ShieldAlert, CheckCircle2, XCircle, CalendarClock, Sparkles } from 'lucide-react';
 import { evaluateDetailed, MAX_DURATION, type Booking, type Minutes, type Outcome } from './booking';
 import { NOW, NOW_LABEL, ROOM, DEFAULT_BOOKINGS } from './fixtures';
+import { toMinutes, formatHHMM, INPUT_ERROR } from './validation';
 import { MockLLMAdapter } from './llm/mockAdapter';
 import { explainAvailability, explanationKey } from './llm/explain';
-
-const toMinutes = (hhmm: string, allowEndOfDay = false): Minutes | null => {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (allowEndOfDay && h === 24 && min === 0) return 1440;
-  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
-  return h * 60 + min;
-};
-
-const formatHHMM = (m: Minutes): string =>
-  `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 
 const mockAdapter = new MockLLMAdapter();
 
@@ -26,6 +14,9 @@ export default function App() {
   const [blocked, setBlocked] = useState(false);
   const [bookings] = useState<Booking[]>([...DEFAULT_BOOKINGS]);
   const [submitted, setSubmitted] = useState(false);
+  // Values frozen when the student presses "Check availability".
+  // The result only changes on the next Check, not while typing.
+  const [checked, setChecked] = useState<{ start: Minutes; end: Minutes; blocked: boolean } | null>(null);
   const [explanation, setExplanation] = useState<string | null>(null);
   const [explanationKeyState, setExplanationKeyState] = useState<string | null>(null);
   const [showExplanation, setShowExplanation] = useState(false);
@@ -35,8 +26,8 @@ export default function App() {
   const parsedEnd = useMemo(() => toMinutes(endInput, true), [endInput]);
 
   const currentKey = useMemo(
-    () => explanationKey(parsedStart, parsedEnd, blocked),
-    [parsedStart, parsedEnd, blocked]
+    () => (checked ? explanationKey(checked.start, checked.end, checked.blocked) : null),
+    [checked]
   );
   const currentKeyRef = useRef(currentKey);
   currentKeyRef.current = currentKey;
@@ -44,17 +35,19 @@ export default function App() {
   const explanationMatches = showExplanation && explanationKeyState === currentKey;
 
   const result = useMemo(() => {
-    if (parsedStart === null || parsedEnd === null) return null;
-    return evaluateDetailed(parsedStart, parsedEnd, NOW, blocked, bookings);
-  }, [parsedStart, parsedEnd, blocked, bookings]);
+    if (checked === null) return null;
+    return evaluateDetailed(checked.start, checked.end, NOW, checked.blocked, bookings);
+  }, [checked, bookings]);
 
-  const inputError =
-    submitted && (parsedStart === null || parsedEnd === null)
-      ? 'Please enter both times as HH:MM (for example 09:30).'
-      : null;
+  const inputError = submitted && checked === null ? INPUT_ERROR : null;
 
   const handleCheck = () => {
     setSubmitted(true);
+    setChecked(
+      parsedStart === null || parsedEnd === null
+        ? null
+        : { start: parsedStart, end: parsedEnd, blocked }
+    );
     setExplanation(null);
     setExplanationKeyState(null);
     setShowExplanation(false);
@@ -64,20 +57,21 @@ export default function App() {
     setStartInput('');
     setEndInput('');
     setSubmitted(false);
+    setChecked(null);
     setExplanation(null);
     setExplanationKeyState(null);
     setShowExplanation(false);
   };
 
   const handleExplain = async () => {
-    if (result === null || parsedStart === null || parsedEnd === null) return;
-    const key = explanationKey(parsedStart, parsedEnd, blocked);
+    if (result === null || checked === null) return;
+    const key = explanationKey(checked.start, checked.end, checked.blocked);
     setExplaining(true);
     const output = await explainAvailability(
       {
         roomLabel: ROOM,
-        start: formatHHMM(parsedStart),
-        end: formatHHMM(parsedEnd),
+        start: formatHHMM(checked.start),
+        end: formatHHMM(checked.end),
         isAvailable: result.kind === 'available',
         reasonCode: result.reasonCode,
       },
@@ -159,7 +153,9 @@ export default function App() {
               </p>
             )}
 
-            {submitted && result && <ResultPanel outcome={result} startInput={startInput} endInput={endInput} />}
+            {submitted && result && checked && (
+              <ResultPanel outcome={result} startLabel={formatHHMM(checked.start)} endLabel={formatHHMM(checked.end)} />
+            )}
 
             {submitted && result && !explanationMatches && (
               <button
@@ -305,12 +301,12 @@ function Toggle({
 
 function ResultPanel({
   outcome,
-  startInput,
-  endInput,
+  startLabel,
+  endLabel,
 }: {
   outcome: Outcome;
-  startInput: string;
-  endInput: string;
+  startLabel: string;
+  endLabel: string;
 }) {
   const available = outcome.kind === 'available';
   return (
@@ -343,7 +339,7 @@ function ResultPanel({
             }`}
           >
             {available
-              ? `${ROOM} is free for ${startInput} – ${endInput}. This is a check only — no booking has been made.`
+              ? `${ROOM} is free for ${startLabel} – ${endLabel}. This is a check only — no booking has been made.`
               : outcome.reason}
           </p>
         </div>
